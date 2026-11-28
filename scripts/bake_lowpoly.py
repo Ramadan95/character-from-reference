@@ -49,7 +49,7 @@ bpy.ops.uv.smart_project(angle_limit=math.radians(66), island_margin=0.004, area
 bpy.ops.object.mode_set(mode='OBJECT')
 
 # ---- material of the low mesh with two fresh images
-mat = bpy.data.materials.new('baked_' + name); mat.use_nodes = True; nt = mat.node_tree
+mat = bpy.data.materials.new('queen_' + name); mat.use_nodes = True; nt = mat.node_tree
 bs = next(n for n in nt.nodes if n.type == 'BSDF_PRINCIPLED'); bs.inputs['Roughness'].default_value = 0.65; bs.inputs['Metallic'].default_value = 0.0
 col = bpy.data.images.new(name + '_color', tex, tex, alpha=False); nrm = bpy.data.images.new(name + '_normal', tex, tex, alpha=False); nrm.colorspace_settings.name = 'Non-Color'
 tc = nt.nodes.new('ShaderNodeTexImage'); tc.image = col; tn = nt.nodes.new('ShaderNodeTexImage'); tn.image = nrm

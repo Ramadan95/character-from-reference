@@ -1,0 +1,22 @@
+{
+  "name": "hero",
+  "height": 1.8,
+  "out": "assembly",
+  "parts": [
+    {
+      "name": "body",
+      "role": "body",
+      "file": "inputs/body.glb",
+      "headless": true
+    },
+    {
+      "name": "cloak",
+      "role": "drape",
+      "file": "inputs/cloak.glb",
+      "from_back": true,
+      "top": "neck",
+      "hem": "mid_shin",
+      "back_seam_gap_m": 0.004
+    }
+  ]
+}

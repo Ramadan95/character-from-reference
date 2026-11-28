@@ -1,7 +1,7 @@
 # Skeleton, weights and pose tests for an assembly made by assemble.py, then a game GLB checked by re-import.
 #   blender -b <name>_assembled.blend -P rig.py -- <assembly dir> [prefix=] [no_chains]
 # Bones get Mixamo names (Hips, Spine, Spine1, Spine2, Neck, Head, LeftShoulder, LeftArm, LeftForeArm, LeftHand, LeftUpLeg, LeftLeg,
-# LeftFoot, LeftToeBase ...), so Mixamo / ActionForge clips retarget without a bone map. Joints come from the body landmarks (marks.json).
+# LeftFoot, LeftToeBase ...). Match the source hierarchy and rest axes before retargeting. Joints come from the body landmarks (marks.json).
 # Weights: bone heat on a WATERTIGHT voxel copy of body+head (heat fails on generated meshes with holes and shells), then carried to every
 # part by the nearest surface, with rules per role: hair, hood and cloak never take arm or leg weights; rigid parts move as one; a prop
 # goes to its hand bone; a cloak gets its own chains. Then: poses (arms up/forward, elbows, walk, squat, twist) with numeric checks.
@@ -278,8 +278,19 @@ def gate(name, ok, text):
     _gate(name, ok, text)
 
 
+import fabric_geometry as fabric
+fabric_meshes = [o for o in meshes if o.get('check_fabric', o.get('role') in ('drape', 'garment'))]
+def fabric_state(o):
+    return fabric.snapshot(o, bpy.context.evaluated_depsgraph_get(), sc.unit_settings.scale_length)
+fabric_rest = {o.name: fabric_state(o) for o in fabric_meshes}
+fabric_poses = {}
 for pname, fn in POSES.items():
     rest_pose(); fn(); worst_s = (None, 1.0, 1.0)
+    for item in fabric_meshes:
+        sample = fabric.measure(fabric_state(item), fabric_rest[item.name])
+        fabric_poses.setdefault(pname, {})[item.name] = sample
+        gate(f'{pname}: {item.name} cloth self-crossings', sample['crossing_pairs'] == 0,
+             f"{sample['crossing_pairs']} transverse triangle pairs")
     for o in meshes:
         me = o.data; ev = np.empty(len(me.edges) * 2, np.int32); me.edges.foreach_get('vertices', ev); ev = ev.reshape(-1, 2)
         r0 = rest_co[o.name]; r1 = posed(o); l0 = np.linalg.norm(r0[ev[:, 0]] - r0[ev[:, 1]], axis=1); l1 = np.linalg.norm(r1[ev[:, 0]] - r1[ev[:, 1]], axis=1)
@@ -306,6 +317,9 @@ for pname, fn in POSES.items():
 rest_pose(); F.clear_gate_colours(meshes)          # the check colours must not travel into the game file as vertex colours
 
 # ================================================================== save, export, re-import
+if fabric_poses:
+    with open(OUT + 'fabric-poses.json', 'w', encoding='utf8') as handle:
+        json.dump(fabric_poses, handle, indent=2)
 ok = all(g[1] for g in REPORT); print('RIG GATE ' + ('PASS' if ok else 'FAIL') + f' ({sum(g[1] for g in REPORT)}/{len(REPORT)})')
 json.dump([{'check': a, 'ok': b, 'text': c} for a, b, c in REPORT] + [{'note': n} for n in NOTES], open(OUT + 'rig_gate.json', 'w', encoding='utf8'), ensure_ascii=False, indent=1)
 name = os.path.basename(bpy.data.filepath).replace('_assembled.blend', '')

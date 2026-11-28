@@ -11,6 +11,7 @@
 # bracer, boot: follows a limb), rigid (pauldron, crown: keeps its shape), helmet (hood, helmet: over head and hair), drape (cloak),
 # rest_on (quiver, sheath on the back), prop (weapon in a hand). Spec format: see references/spec.md.
 import bpy, bmesh, sys, os, json, math, time
+from contextlib import contextmanager
 import numpy as np
 from mathutils import Vector, Matrix
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -25,6 +26,11 @@ ONLY = set(argv[1:])
 for o in list(bpy.data.objects): bpy.data.objects.remove(o, do_unlink=True)
 sc = bpy.context.scene; sc.view_settings.view_transform = 'Standard'
 REPORT, NOTES = [], []
+import fabric_geometry as fabric
+fabric_source = {}
+fabric_placed = {}
+fabric_steps = {}
+fabric_trials = {}
 HIDE = []          # zones of the body under closed rigid armour (filled by the parts, applied at the end)
 
 
@@ -45,7 +51,38 @@ HF = float(SPEC.get('height', 1.8))
 OBJ = {}                      # name -> object (mirrored twins too)
 
 
+def is_fabric(ps):
+    return ps.get('fabric', ps['role'] in ('drape', 'garment'))
+
+
+def fabric_state(ob):
+    bpy.context.view_layer.update()
+    return fabric.snapshot(ob, bpy.context.evaluated_depsgraph_get(), sc.unit_settings.scale_length)
+
+
+@contextmanager
+def cloth_edit(ob, label):
+    if not ob.get('check_fabric'):
+        yield
+        return
+    from collar_fit import limit_new_crossings
+    before = F.V(ob)
+    reference = fabric_state(ob)
+    yield
+    trial = limit_new_crossings(ob, before, reference, fabric_state)
+    fabric_trials.setdefault(ob.name, {})[label] = trial
+    fabric_steps.setdefault(ob.name, {})[label] = fabric.measure(fabric_state(ob), fabric_placed[ob.name])
+
+
+def load_part(ps, name=None):
+    ob = F.load_glb(pth(ps['file']), name or ps['name'])
+    if is_fabric(ps):
+        fabric_source[ps['name']] = fabric.measure(fabric_state(ob))
+    return ob
+
+
 def tag(ob, ps, side=None):
+    ob['check_fabric'] = bool(is_fabric(ps))
     ob['role'] = ps['role']; ob['part'] = ps['name']; ob['side'] = side or ps.get('side', 'C')
     if ps.get('bone'): ob['bone'] = ps['bone']
     OBJ[ob.name] = ob
@@ -54,12 +91,12 @@ def tag(ob, ps, side=None):
 # ================================================================== body: the base everything is measured on
 bs = PARTS[0]; assert bs['role'] == 'body', 'the spec needs a part with role "body"'
 HEADLESS = bs.get('headless', True)
-body = F.load_glb(pth(bs['file']), 'body'); p = V(body)
+body = load_part(bs, 'body'); p = V(body)
 # The head is sized by the BODY'S NECK (its neck as wide as the neck stump), or by "heads" (how many head heights tall the figure is:
 # realistic 7.5, heroic 8-9) when the spec says so. The body is then scaled so that body + head together are `height` metres.
 hps = next((q for q in PARTS if q['role'] == 'head'), None); HEAD0 = None
 if HEADLESS and hps:
-    hd = F.load_glb(pth(hps['file']), 'head'); fm, fbad = BM.face_marks(hd, hps.get('marks')); raw_h = float(np.ptp(p[:, 2]))
+    hd = load_part(hps, 'head'); fm, fbad = BM.face_marks(hd, hps.get('marks')); raw_h = float(np.ptp(p[:, 2]))
     topb = p[p[:, 2] > p[:, 2].max() - 0.012 * raw_h]; neck_raw = float(np.ptp(topb[:, 0])) / raw_h          # neck width / body model height
     chin_top = fm['top'] - (fm['mouth'] - 0.45 * fm['unit']); above = fm['top'] - fm['neck']                  # chin to crown; neck joint to crown
     if SPEC.get('heads'): hs = HF / float(SPEC['heads']) / chin_top; HB = HF - above * hs
@@ -211,7 +248,7 @@ def do_head(ps):
 # ================================================================== hair (a wig: cap + locks, with an opening for the face)
 def do_hair(ps):
     head = OBJ['head']; E = EXTRA; hh = E['hh']; q = V(head); HL, EYE, MOUTH = E['HL'], E['EYE'], E['MOUTH']
-    hair = F.load_glb(pth(ps['file']), 'hair'); r = V(hair); rz0, rz1 = r[:, 2].min(), r[:, 2].max(); rw = float(np.ptp(r[:, 0])); rcx = float((r[:, 0].min() + r[:, 0].max()) / 2)
+    hair = load_part(ps, 'hair'); r = V(hair); rz0, rz1 = r[:, 2].min(), r[:, 2].max(); rw = float(np.ptp(r[:, 0])); rcx = float((r[:, 0].min() + r[:, 0].max()) / 2)
     cap = r[r[:, 2] > rz1 - 0.15 * (rz1 - rz0)]; cap_cy = float((cap[:, 1].min() + cap[:, 1].max()) / 2)
     mid = r[(np.abs(r[:, 0] - rcx) < 0.02 * rw) & (r[:, 1] < cap_cy)]
     apex_z = float(mid[:, 2].min()); apex_y = float(mid[mid[:, 2] < apex_z + 0.01 * (rz1 - rz0)][:, 1].min())
@@ -256,7 +293,7 @@ def do_hair(ps):
 
 # ================================================================== wrap: skirt, belt, sash - its top ring sits on the body
 def do_wrap(ps):
-    ob = F.load_glb(pth(ps['file']), ps['name']); k_ = V(ob); kz0, kz1 = k_[:, 2].min(), k_[:, 2].max(); kh = kz1 - kz0
+    ob = load_part(ps); k_ = V(ob); kz0, kz1 = k_[:, 2].min(), k_[:, 2].max(); kh = kz1 - kz0
     ring = k_[k_[:, 2] > kz1 - 0.03 * kh]; rcx, rcy = float((ring[:, 0].min() + ring[:, 0].max()) / 2), float((ring[:, 1].min() + ring[:, 1].max()) / 2)
     ang = np.degrees(np.arctan2(ring[:, 1] - rcy, ring[:, 0] - rcx)); rr = np.hypot(ring[:, 0] - rcx, ring[:, 1] - rcy)
     sect = lambda c: rr[np.abs(((ang - c) + 180) % 360 - 180) < 20]
@@ -305,7 +342,7 @@ def do_wrap(ps):
 
 # ================================================================== shell: placed by its box and pulled out of the body
 def do_shell(ps):
-    ob = F.load_glb(pth(ps['file']), ps['name']); k_ = V(ob)          # between two heights of the body ("top", "bottom"), centred at "x" (share of the height)
+    ob = load_part(ps); k_ = V(ob)          # between two heights of the body ("top", "bottom"), centred at "x" (share of the height)
     zt, zb = level(ps['top']), level(ps['bottom']); s = (zt - zb) / float(np.ptp(k_[:, 2])) * ps.get('scale', 1.0); zc = (zt + zb) / 2; xc = ps.get('x', 0.0) * HF
     s_ = BP[np.abs(BP[:, 2] - zc) < 0.01 * HF]; s_ = s_[np.abs(s_[:, 0] - xc) < 0.15 * HF]; yc = float((s_[:, 1].min() + s_[:, 1].max()) / 2) + ps.get('back', 0.0) * SZ
     c = (k_.min(0) + k_.max(0)) / 2
@@ -324,7 +361,7 @@ def do_sleeve(ps):
     # bracer "from": ["wrist", "elbow", 0.08], "to": ["wrist", "elbow", 1.05]
     boot = ps['limb'] == 'leg' and ps['from'] in ('sole', ['sole'])
     A = limb_at(ps['limb'], side, ps['from'], ps.get('sole', 0.004) * SZ); B = limb_at(ps['limb'], side, ps['to'])   # a boot's sole a little under the body's (not the same plane)
-    ob = F.load_glb(pth(ps['file']), ps['name']); co = V(ob); c, ax = pca_axis(co); ax = ax if ax[2] > 0 else -ax
+    ob = load_part(ps); co = V(ob); c, ax = pca_axis(co); ax = ax if ax[2] > 0 else -ax
     if ps.get('flip'): ax = -ax
     t = (co - c) @ ax; L = float(t.max() - t.min()); s = float(np.linalg.norm(B - A)) / L * ps.get('scale', 1.0)
     bot = c + ax * t.min(); R = F.align_dirs(ax, B - A)
@@ -405,7 +442,7 @@ def do_rigid(ps):
     side = ps.get('side', 'R'); sg = -1 if side == 'R' else 1
     # main anchor: a joint of the body ("joint": shoulder by default). The piece is centred over it ("out", "up", "back" move it, as
     # shares of the height) and is as tall as "height" (or as wide as "width") says, also a share of the figure height.
-    ob = F.load_glb(pth(ps['file']), ps['name']); a_ = V(ob); jt = np.array(M[f'{ps.get("joint", "shoulder")}_{side}'], float)
+    ob = load_part(ps); a_ = V(ob); jt = np.array(M[f'{ps.get("joint", "shoulder")}_{side}'], float)
     s = (ps['height'] * HF / float(np.ptp(a_[:, 2])) if 'height' in ps else ps['width'] * HF / float(np.ptp(a_[:, 0]))) * ps.get('scale', 1.0)
     c0 = (a_.min(0) + a_.max(0)) / 2; flip = (ps.get('raw_side', 'R') != side)
     Mx = Matrix.Diagonal((-1 if flip else 1, 1, 1, 1))
@@ -457,7 +494,7 @@ def do_garment(ps):
     is centred on the skull front to back; "back" - it hangs just behind the back. Then it is treated as cloth: pushed out of what is
     under it in broad patches, its inner side that ended up inside the body cut off, and whatever of it runs through rigid armour
     that lies on top of it (pauldrons) cut away - that part is hidden under the armour."""
-    ob = F.load_glb(pth(ps['file']), ps['name']); a_ = V(ob); x0, x1, z0, z1 = picture_box(ps['picture'])
+    ob = load_part(ps); a_ = V(ob); x0, x1, z0, z1 = picture_box(ps['picture'])
     if ps.get('turn'): F.transform(ob, Matrix.Rotation(math.radians(ps['turn']), 4, 'Z')); a_ = V(ob)
     mh, mw = float(np.ptp(a_[:, 2])), float(np.ptp(a_[:, 0])); s = (z1 - z0) / mh; wr = (x1 - x0) / (mw * s)
     gate(ps['name'], 'proportions as drawn', 0.8 < wr < 1.25, f'drawn {x1 - x0:.3f} x {z1 - z0:.3f} m; the model at that height is {mw * s:.3f} m wide (ratio {wr:.2f}, allowed 0.80-1.25)')
@@ -565,7 +602,7 @@ def do_crown(ps):
     """Main anchor: the skull. Width and height from the picture it was drawn in on the assembly ("picture"), else "width" in skull
     widths and "at" in head heights above the eyes. Then it is widened evenly (never bent: it is metal) until nothing it is worn over
     (the hood, the hair, the head) comes through its band, plus `gap`."""
-    E = EXTRA; head = OBJ['head']; hh = E['hh']; ob = F.load_glb(pth(ps['file']), ps['name']); a_ = V(ob)
+    E = EXTRA; head = OBJ['head']; hh = E['hh']; ob = load_part(ps); a_ = V(ob)
     if ps.get('picture'): x0, x1, z0, z1 = picture_box(ps['picture']); w = x1 - x0; zc = (z0 + z1) / 2
     else: w = ps.get('width', 1.25) * E['sk_w']; zc = float(E['EYE'][2]) + ps.get('at', 0.45) * hh
     c0 = (a_.min(0) + a_.max(0)) / 2; s = w / float(np.ptp(a_[:, 0])); yc = (E['HL'][1] + E['sk_back']) / 2 + ps.get('back', 0.0) * hh
@@ -594,7 +631,7 @@ def do_helmet(ps):
     E = EXTRA; head = OBJ['head']; hh = E['hh']
     # main anchor: the skull. "width": its whole width in skull widths (a plain helmet ~1.3, a hood with a mantle 2-2.5);
     # "up": how far its top stands above the skull, in head heights (a crown or spikes on top count)
-    ob = F.load_glb(pth(ps['file']), ps['name']); a_ = V(ob)
+    ob = load_part(ps); a_ = V(ob)
     s = ps.get('width', 2.0) * E['sk_w'] / float(np.ptp(a_[:, 0])) * ps.get('scale', 1.0)
     c = (a_.min(0) + a_.max(0)) / 2; hy = (E['HL'][1] + E['sk_back']) / 2 + ps.get('back', 0.0) * hh
     ob.matrix_world = Matrix.Translation((0, hy, E['TOP'] + ps.get('up', 0.1) * hh)) @ Matrix.Scale(s, 4) @ Matrix.Translation((-c[0], -c[1], -a_[:, 2].max())); F.apply(ob); tag(ob, ps)
@@ -699,7 +736,7 @@ def do_helmet(ps):
 
 # ================================================================== drape: a cloak, laid on the shoulders and back
 def do_drape(ps):
-    ob = F.load_glb(pth(ps['file']), ps['name'])
+    ob = load_part(ps)
     if ps.get('from_back', True): F.transform(ob, Matrix.Rotation(math.pi, 4, 'Z'))          # generated from a back view: its outside faced the camera
     # main anchor: the shoulders. "top" and "hem" are heights on the body (defaults: the neck, the middle of the shin);
     # "width": how wide it hangs at the hem, in shoulder widths (default: the model's own proportions)
@@ -707,15 +744,29 @@ def do_drape(ps):
     kw = ps['width'] * 2 * M['shoulder_out'] / (float(np.ptp(a_[:, 0])) * s) if ps.get('width') else 1.0
     c = (a_.min(0) + a_.max(0)) / 2
     ob.matrix_world = Matrix.Translation((0, M['chest_back'] + 0.03 * SZ, zt)) @ Matrix.Diagonal((s * kw, s, s, 1)) @ Matrix.Translation((-c[0], -c[1], -a_[:, 2].max())); F.apply(ob); tag(ob, ps)
+    if is_fabric(ps):
+        fabric_placed[ob.name] = fabric_state(ob)
+        fabric_steps[ob.name] = {'placed': fabric.measure(fabric_placed[ob.name])}
     arms = np.zeros(len(BP), bool)
     for sd in 'RL':
         line = limb_line('arm', sd)
         for a, b in zip(line[:-1], line[1:]):
             ab = b - a; t = np.clip(((BP - a) @ ab) / (ab @ ab), 0, 1); arms |= np.linalg.norm(BP - (a + t[:, None] * ab), axis=1) < 0.05 * HF
     base = [BP[~arms]] + [F.surface_points(o, 40000)[0] for o in OBJ.values() if o.get('role') in ('wrap', 'shell', 'sleeve', 'rigid', 'hair', 'helmet') and not (o.get('role') == 'sleeve' and 'arm' in str(o.get('part')))]
-    basep = np.concatenate(base); F.drape(ob, basep, HF, gap=ps.get('gap', 0.006), collar=ps.get('collar', 0.03))
+    basep = np.concatenate(base)
+    with cloth_edit(ob, 'draped'):
+        F.drape(ob, basep, HF, gap=ps.get('gap', 0.006), collar=ps.get('collar', 0.03))
     under = [body] + [o for o in OBJ.values() if o.get('role') in ('wrap', 'shell', 'sleeve', 'rigid', 'hair', 'helmet') and o != ob]
-    per = fit_rounds(ob, under, SZ); a_ = V(ob)
+    if 'back_seam_gap_m' in ps:
+        from collar_fit import seat_back_panel
+        with cloth_edit(ob, 'collar_adjusted'):
+            contacts = seat_back_panel(ob, under, M['chest'], zt, M['shoulder_out'], HF, float(ps['back_seam_gap_m']))
+        note(ps['name'], f'upper back panel fitted using {contacts} paired surface rays')
+    with cloth_edit(ob, 'body_clearance'):
+        per = fit_rounds(ob, under, SZ)
+    a_ = V(ob)
+    if fabric_trials.get(ob.name, {}).get('body_clearance', {}).get('applied_strength', 1) != 1:
+        per = {o.name: F.inside_count(F.tree(o), a_, SZ)[0] for o in under}
     gate(ps['name'], 'outside the body and the clothes', not sum(per.values()), ', '.join(f'{k} {v}' for k, v in per.items() if v) or 'no points inside')
     up = a_[(a_[:, 2] > M['chest']) & (a_[:, 2] < NB[2]) & (np.abs(a_[:, 0]) < 0.08 * HF)]
     gb = F.nearest_dist(F.tree_of([body]), up[up[:, 1] < np.percentile(up[:, 1], 50)]) if len(up) > 20 else np.array([9.0])
@@ -727,7 +778,7 @@ def do_drape(ps):
 
 # ================================================================== rest_on: quiver, sheath, bag on the back
 def do_rest_on(ps):
-    ob = F.load_glb(pth(ps['file']), ps['name']); co = V(ob); c, ax = pca_axis(co); ax = ax if ax[2] > 0 else -ax
+    ob = load_part(ps); co = V(ob); c, ax = pca_axis(co); ax = ax if ax[2] > 0 else -ax
     L = float(np.ptp((co - c) @ ax)); s = ps['len_h'] * HF / L
     lean = math.degrees(math.atan2(ax[0], ax[2])); roll = ps.get('roll', 0.0)
     xz = ps.get('at_h', [0.0, 0.6]); at = Vector((xz[0] * HF, M['chest_back'] + 0.1 * HF, xz[1] * HF))
@@ -760,7 +811,7 @@ def do_rest_on(ps):
 # ================================================================== prop: in a hand (bound to the hand bone by the rig)
 def do_prop(ps):
     side = ps.get('hand', 'L'); sg = -1 if side == 'R' else 1
-    ob = F.load_glb(pth(ps['file']), ps['name']); co = V(ob); c, ax = pca_axis(co); ax = ax if ax[2] > 0 else -ax
+    ob = load_part(ps); co = V(ob); c, ax = pca_axis(co); ax = ax if ax[2] > 0 else -ax
     t = (co - c) @ ax; L = float(np.ptp(t)); s = ps['len_h'] * HF / L; grip = c + ax * (t.min() + ps.get('grip', 0.5) * L)
     w, f = np.array(M[f'wrist_{side}']), np.array(M[f'fingertip_{side}']); palm = w + 0.38 * (f - w) + np.array((0, -ps.get('front', 0.025) * HF, 0))
     R = F.align_dirs(ax, ps.get('dir', (0, 0, 1)))
@@ -774,6 +825,19 @@ for ps in PARTS[1:]:
 
 # ================================================================== totals, save, renders
 objs = list(OBJ.values()); tot = sum(F.tris(o) for o in objs)
+fabric_results = {}
+for item in objs:
+    if item.get('check_fabric'):
+        source = fabric_source[item['part']]
+        fitted = fabric.measure(fabric_state(item), fabric_placed.get(item.name))
+        fabric_results[item.name] = {'source': source, **fabric_steps.get(item.name, {}), 'fitted': fitted}
+        if item.name in fabric_trials:
+            fabric_results[item.name]['fit_trials'] = fabric_trials[item.name]
+        gate(item.name, 'fabric self-crossings after fitting', fitted['crossing_pairs'] == 0,
+             f"source {source['crossing_pairs']}, fitted {fitted['crossing_pairs']} transverse triangle pairs")
+if fabric_results:
+    with open(OUT + 'fabric-fit.json', 'w', encoding='utf8') as handle:
+        json.dump(fabric_results, handle, indent=2)
 budget = SPEC.get('budget_tris')
 if budget: gate('all', 'triangle budget', tot <= budget, f'{tot} triangles (budget {budget}): ' + ', '.join(f'{o.name} {F.tris(o)}' for o in objs))
 else: note('all', f'{tot} triangles: ' + ', '.join(f'{o.name} {F.tris(o)}' for o in objs))
@@ -786,9 +850,14 @@ json.dump(marks, open(OUT + 'marks.json', 'w'), indent=1)
 json.dump([{'part': a, 'check': b, 'ok': c, 'text': d} for a, b, c, d in REPORT] + [{'part': a, 'note': b} for a, b in NOTES], open(OUT + 'gate.json', 'w', encoding='utf8'), ensure_ascii=False, indent=1)
 F.clear_gate_colours(objs)
 bpy.ops.wm.save_as_mainfile(filepath=OUT + SPEC.get('name', 'character') + '_assembled.blend')
-F.turnaround(sc, OUT, 'turn', objs, HF)
+if SPEC.get('preview', 'full') == 'quick':
+    F.setup_look(sc, 'tex')
+    for yaw in (0, 90, 180):
+        F.shot(sc, OUT + f'turn_full_tex_{yaw:03d}.png', yaw, 0, HF * 1.12, (0, 0, HF * 0.5), (520, 760))
+else:
+    F.turnaround(sc, OUT, 'turn', objs, HF)
 top_z = max(float(V(o)[:, 2].max()) for o in objs)
-if 'head' in OBJ:
+if 'head' in OBJ and SPEC.get('preview', 'full') != 'quick':
     E = EXTRA; F.setup_look(sc, 'tex')
     for yaw in range(0, 360, 45): F.shot(sc, f'{OUT}turn_head_tex_{yaw:03d}.png', yaw, 0, E['hh'] * 1.5, (0, float((E['HL'][1] + E['sk_back']) / 2), float(E['MOUTH'][2])), (600, 600))
 # Optional: a front view framed like the reference sheet, only for the side-by-side picture (compare_sheet.py). Nothing is placed by it.

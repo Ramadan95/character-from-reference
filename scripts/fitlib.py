@@ -1,7 +1,7 @@
 # Shared geometry helpers for the character pipeline (Blender 5.x, numpy). Run inside Blender only.
 # Conventions: Z up, the character faces -Y, its RIGHT side is -X (as seen on a front sheet: the viewer's left = the character's right),
 # soles at z = 0, all sizes in metres.
-# Born on a test character (a "crimson queen" archer): every helper here replaced a "by eye" step that had failed.
+# Born on the "crimson queen" (WarcraftJam, Nov 2026): every helper here replaced an "by eye" step that had failed.
 import bpy, bmesh, math, os
 import numpy as np
 from mathutils import Vector, Matrix
